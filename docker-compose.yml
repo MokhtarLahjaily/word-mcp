@@ -1,0 +1,10 @@
+services:
+  word-mcp:
+    build: .
+    container_name: word-mcp-server
+    volumes:
+      - ./generated_reports:/app/output
+    environment:
+      - OUTPUT_DIR=/app/output
+    stdin_open: true # usage of stdin for MCP
+    tty: true        # usage of tty for MCP
