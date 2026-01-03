@@ -1,6 +1,8 @@
-import { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, HeadingLevel, WidthType, BorderStyle } from "docx";
+import { Document, Packer, Paragraph, Table, TableCell, TableRow, TextRun, HeadingLevel, WidthType, BorderStyle, ShadingType } from "docx";
 import * as fs from "fs";
 import * as path from "path";
+import { unified } from "unified";
+import remarkParse from "remark-parse";
 
 export interface ReportSection {
     heading: string;
@@ -72,22 +74,12 @@ export class WordGenerator {
                 })
             );
 
-            // plain content (basic markdown support: splitting by lines)
+            // parse markdown content using AST
             if (section.content) {
-                const lines = section.content.split("\n");
-                for (const line of lines) {
-                    // Basic bold handling for **text**
-                    // This is a very primitive parser.
-                    const textRuns = this.parseMarkdownLine(line);
-                    elements.push(
-                        new Paragraph({
-                            children: textRuns,
-                            spacing: {
-                                after: 100
-                            }
-                        })
-                    );
-                }
+                const processor = unified().use(remarkParse);
+                const ast = processor.parse(section.content);
+                const renderedContent = this.renderAstNode(ast);
+                elements.push(...renderedContent);
             }
 
             // table
@@ -99,22 +91,135 @@ export class WordGenerator {
         return elements;
     }
 
-    private parseMarkdownLine(line: string): TextRun[] {
-        // Very basic bold parser: **text**
-        const parts = line.split(/(\*\*.*?\*\*)/);
-        return parts.map(part => {
-            if (part.startsWith("**") && part.endsWith("**")) {
-                return new TextRun({
-                    text: part.slice(2, -2),
-                    bold: true
-                });
+    private renderAstNode(node: any): (Paragraph | Table)[] {
+        switch (node.type) {
+            case 'root':
+                return node.children.flatMap((child: any) => this.renderAstNode(child));
+
+            case 'paragraph':
+                return [
+                    new Paragraph({
+                        children: this.renderInlineChildrenWithStyle(node.children),
+                        spacing: { after: 100 }
+                    })
+                ];
+
+            case 'heading':
+                // Use explicit typing or any to avoid "is a value" error if HeadingLevel is an object
+                const levels: Record<number, any> = {
+                    1: HeadingLevel.HEADING_1,
+                    2: HeadingLevel.HEADING_2,
+                    3: HeadingLevel.HEADING_3,
+                    4: HeadingLevel.HEADING_4,
+                    5: HeadingLevel.HEADING_5,
+                    6: HeadingLevel.HEADING_6,
+                };
+                return [
+                    new Paragraph({
+                        heading: levels[node.depth] || HeadingLevel.HEADING_1,
+                        children: this.renderInlineChildrenWithStyle(node.children),
+                        spacing: { before: 200, after: 100 }
+                    })
+                ];
+
+            case 'list':
+                return node.children.flatMap((child: any) => this.renderListItem(child, node.ordered));
+
+            case 'code':
+                return [
+                    new Paragraph({
+                        children: [
+                            new TextRun({
+                                text: node.value,
+                                font: "Courier New",
+                                size: 20,
+                            })
+                        ],
+                        shading: {
+                            type: ShadingType.CLEAR,
+                            fill: "F5F5F5",
+                        },
+                        spacing: { after: 100 }
+                    })
+                ];
+
+            case 'blockquote':
+                return node.children.flatMap((child: any) => this.renderAstNode(child));
+
+            case 'html':
+                return [];
+
+            default:
+                // console.warn(`Unhandled block definition: ${node.type}`);
+                return [];
+        }
+    }
+
+    private renderListItem(node: any, ordered: boolean): (Paragraph | Table)[] {
+        const results: (Paragraph | Table)[] = [];
+
+        node.children.forEach((child: any, index: number) => {
+            if (child.type === 'paragraph') {
+                const paraOpts: any = {
+                    children: this.renderInlineChildrenWithStyle(child.children),
+                    spacing: { after: 50 },
+                };
+
+                if (index === 0) {
+                    paraOpts.bullet = { level: 0 };
+                } else {
+                    paraOpts.indent = { left: 720 };
+                }
+                results.push(new Paragraph(paraOpts));
+            } else if (child.type === 'list') {
+                results.push(...this.renderAstNode(child));
+            } else if (child.type === 'code') {
+                const codeBlock = this.renderAstNode(child)[0];
+                results.push(codeBlock);
+            } else {
+                results.push(...this.renderAstNode(child));
             }
-            return new TextRun({ text: part });
         });
+
+        return results;
+    }
+
+    private renderInlineChildrenWithStyle(nodes: any[], style: { bold?: boolean, italics?: boolean } = {}): TextRun[] {
+        return nodes.flatMap(node => this.renderInlineNodeWithStyle(node, style));
+    }
+
+    private renderInlineNodeWithStyle(node: any, style: { bold?: boolean, italics?: boolean } = {}): TextRun[] {
+        switch (node.type) {
+            case 'text':
+                return [new TextRun({ text: node.value, bold: style.bold, italics: style.italics })];
+
+            case 'strong':
+                return this.renderInlineChildrenWithStyle(node.children, { ...style, bold: true });
+
+            case 'emphasis':
+                return this.renderInlineChildrenWithStyle(node.children, { ...style, italics: true });
+
+            case 'inlineCode':
+                return [new TextRun({
+                    text: node.value,
+                    font: "Courier New",
+                    bold: style.bold,
+                    italics: style.italics,
+                    shading: { type: ShadingType.CLEAR, fill: "E6E6E6" }
+                })];
+
+            case 'link':
+                return this.renderInlineChildrenWithStyle(node.children, { ...style, italics: true, color: "0000FF" } as any);
+
+            default:
+                if (node.children) {
+                    return this.renderInlineChildrenWithStyle(node.children, style);
+                }
+                return [];
+        }
     }
 
     private createTable(headers: string[], rows: string[][]): Table {
-        // Create header row
         const headerRow = new TableRow({
             children: headers.map(
                 (header) =>
@@ -128,7 +233,6 @@ export class WordGenerator {
             ),
         });
 
-        // Create data rows
         const dataRows = rows.map(
             (row) =>
                 new TableRow({
@@ -137,7 +241,7 @@ export class WordGenerator {
                             new TableCell({
                                 children: [new Paragraph(cell)],
                                 width: {
-                                    size: 100 / headers.length, // Distribute evenly for now
+                                    size: 100 / headers.length,
                                     type: WidthType.PERCENTAGE,
                                 }
                             })
